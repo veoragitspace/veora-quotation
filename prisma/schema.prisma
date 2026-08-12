@@ -1,0 +1,370 @@
+// Veora Quotation — data model
+//
+// Design notes that matter:
+//
+// 1. Money is stored as Decimal (never float) and converted to `number` only at
+//    the DTO boundary in src/server/dto.ts. Quantities keep 3 decimal places
+//    because sqft areas like 2.415 are real.
+//
+// 2. A Quote is the *deal*. A QuoteRevision is what the client was actually
+//    shown. Once a revision is sent it is locked and never mutated again — you
+//    supersede it with a new revision. That is what makes "Rev A said 4.8L"
+//    still true a year later.
+//
+// 3. Every revision snapshots the numbers it depended on: the daily overhead
+//    rate, and on each line the catalog item's name/attributes/rate at the time.
+//    Editing your rate master must never silently restate an old quotation.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+  runtime  = "nodejs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─────────────────────────────────────────────────────────── auth & settings
+
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  name         String?
+  passwordHash String
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@map("users")
+}
+
+/// Singleton row (id = "singleton"). Company identity + quoting defaults.
+model CompanySettings {
+  id String @id @default("singleton")
+
+  companyName String  @default("")
+  addressLine String  @default("")
+  city        String  @default("")
+  phone       String  @default("")
+  email       String  @default("")
+  gstin       String  @default("")
+  website     String  @default("")
+  /// data: URI or absolute URL, drawn on the PDF letterhead.
+  logoDataUrl String?
+
+  // Quoting defaults applied to every new quotation.
+  quotePrefix     String  @default("QT")
+  defaultMargin   Decimal @default(25) @db.Decimal(6, 2)
+  defaultGstPct   Decimal @default(18) @db.Decimal(5, 2)
+  defaultValidity Int     @default(15) // days a quote stays valid
+  defaultTerms    String  @default("")
+
+  /// Working days per month used to spread fixed expenses across projects.
+  overheadDivisor Decimal @default(30) @db.Decimal(6, 2)
+
+  /// What the overhead allocation is called on the client's quotation. It is a
+  /// real line they will read, so it should describe the work — not "overheads".
+  overheadLabel String @default("Workshop & project management")
+
+  updatedAt DateTime @updatedAt
+
+  @@map("company_settings")
+}
+
+// ─────────────────────────────────────────────────────────────── rate master
+
+model Section {
+  id          String  @id @default(cuid())
+  /// Two-digit ordering key shown in the UI ("04"). Unique, human-facing.
+  num         String  @unique
+  name        String
+  unitDefault String  @default("pc")
+  /// Sections you added yourself can be renamed; seeded ones are fixed.
+  custom      Boolean @default(false)
+  sortOrder   Int     @default(0)
+
+  archivedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  columns SectionColumn[]
+  items   CatalogItem[]
+
+  @@index([archivedAt, sortOrder])
+  @@map("sections")
+}
+
+/// A per-section attribute that every item in that section carries (Brand,
+/// Thickness, Finish…). Adding one here backfills an empty value on all items.
+model SectionColumn {
+  id        String @id @default(cuid())
+  sectionId String
+  label     String
+  sortOrder Int    @default(0)
+
+  section Section    @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+  values  ItemAttr[]
+
+  @@unique([sectionId, label])
+  @@index([sectionId, sortOrder])
+  @@map("section_columns")
+}
+
+model CatalogItem {
+  id        String  @id @default(cuid())
+  sectionId String
+  name      String
+  unit      String
+  /// Your cost, per unit. The client never sees this number directly.
+  rate      Decimal @db.Decimal(14, 2)
+  notes     String  @default("")
+  sortOrder Int     @default(0)
+
+  archivedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  section Section       @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+  attrs   ItemAttr[]
+  extras  ItemExtra[]
+  history RateHistory[]
+
+  @@index([sectionId, archivedAt, sortOrder])
+  @@map("catalog_items")
+}
+
+/// Value of a section-wide column for one item.
+model ItemAttr {
+  itemId   String
+  columnId String
+  value    String @default("")
+
+  item   CatalogItem   @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  column SectionColumn @relation(fields: [columnId], references: [id], onDelete: Cascade)
+
+  @@id([itemId, columnId])
+  @@map("item_attrs")
+}
+
+/// A detail that belongs to ONE item only — the "Only this item" branch of the
+/// prototype's Add-detail control, kept distinct from section-wide columns.
+model ItemExtra {
+  id        String @id @default(cuid())
+  itemId    String
+  label     String
+  value     String @default("")
+  sortOrder Int    @default(0)
+
+  item CatalogItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([itemId, sortOrder])
+  @@map("item_extras")
+}
+
+/// Audit trail: who changed a cost, when, and by how much. Lets you explain a
+/// margin swing between two quotations months apart.
+model RateHistory {
+  id        String   @id @default(cuid())
+  itemId    String
+  oldRate   Decimal  @db.Decimal(14, 2)
+  newRate   Decimal  @db.Decimal(14, 2)
+  changedBy String?
+  changedAt DateTime @default(now())
+
+  item CatalogItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([itemId, changedAt])
+  @@index([changedAt])
+  @@map("rate_history")
+}
+
+// ────────────────────────────────────────────────────────── fixed expenses
+
+model OverheadExpense {
+  id        String   @id @default(cuid())
+  name      String
+  /// Rupees per month, whether or not a project is running.
+  amount    Decimal  @db.Decimal(14, 2)
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("overhead_expenses")
+}
+
+// ────────────────────────────────────────────────────────────────── clients
+
+model Client {
+  id      String @id @default(cuid())
+  name    String
+  phone   String @default("")
+  email   String @default("")
+  address String @default("")
+  notes   String @default("")
+
+  archivedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  quotes Quote[]
+
+  @@index([archivedAt, name])
+  @@map("clients")
+}
+
+// ──────────────────────────────────────────────────────── quotes & revisions
+
+enum QuoteStatus {
+  DRAFT
+  SENT
+  ACCEPTED
+  REJECTED
+  EXPIRED
+}
+
+model Quote {
+  id          String      @id @default(cuid())
+  /// Assigned on first save: QT-2026-001. Null while still a draft shell.
+  qno         String?     @unique
+  status      QuoteStatus @default(DRAFT)
+  projectType String      @default("Other")
+  /// Free-text site/project description ("Villa 12 — 6 bathroom vanities").
+  site        String      @default("")
+  issuedOn    DateTime    @default(now())
+
+  clientId String?
+  client   Client? @relation(fields: [clientId], references: [id], onDelete: SetNull)
+
+  /// The revision currently open for editing or most recently issued.
+  currentRevisionId  String? @unique
+  /// Set when the client accepts a specific revision.
+  acceptedRevisionId String?
+
+  sentAt     DateTime?
+  decidedAt  DateTime?
+  archivedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  revisions QuoteRevision[] @relation("QuoteRevisions")
+
+  @@index([status, issuedOn])
+  @@index([clientId])
+  @@index([archivedAt, updatedAt])
+  @@map("quotes")
+}
+
+model QuoteRevision {
+  id      String @id @default(cuid())
+  quoteId String
+  /// 1-based. Rendered as Rev A, Rev B, … by revisionLabel().
+  version Int
+
+  /// A revision is editable until it is locked. Locking happens on send.
+  lockedAt DateTime?
+  sentAt   DateTime?
+
+  // ── pricing inputs, frozen per revision ────────────────────────────────
+  projectDays Decimal   @default(0) @db.Decimal(8, 2)
+  overheadOn  Boolean   @default(true)
+  marginPct   Decimal   @default(25) @db.Decimal(6, 2)
+  discountPct Decimal   @default(0) @db.Decimal(6, 2)
+  gstOn       Boolean   @default(true)
+  gstPct      Decimal   @default(18) @db.Decimal(5, 2)
+  terms       String    @default("")
+  validUntil  DateTime?
+
+  /// Snapshot of the overhead maths at the moment this revision was priced, so
+  /// later edits to your expense sheet cannot restate an issued quotation.
+  overheadMonthly Decimal @default(0) @db.Decimal(14, 2)
+  overheadDivisor Decimal @default(30) @db.Decimal(6, 2)
+  overheadPerDay  Decimal @default(0) @db.Decimal(14, 2)
+
+  /// Snapshotted from settings when the revision is created, then editable per
+  /// job — renaming it later must not alter a quotation already sent.
+  overheadLabel String @default("Workshop & project management")
+
+  // ── computed totals, recomputed on every save of a draft ───────────────
+  materialsCost  Decimal @default(0) @db.Decimal(14, 2)
+  overheadCost   Decimal @default(0) @db.Decimal(14, 2)
+  cogs           Decimal @default(0) @db.Decimal(14, 2)
+  marginAmount   Decimal @default(0) @db.Decimal(14, 2)
+  discountAmount Decimal @default(0) @db.Decimal(14, 2)
+  taxableAmount  Decimal @default(0) @db.Decimal(14, 2)
+  gstAmount      Decimal @default(0) @db.Decimal(14, 2)
+  grandTotal     Decimal @default(0) @db.Decimal(14, 2)
+  netMargin      Decimal @default(0) @db.Decimal(14, 2)
+
+  notes     String   @default("")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  quote Quote       @relation("QuoteRevisions", fields: [quoteId], references: [id], onDelete: Cascade)
+  units QuoteUnit[]
+
+  @@unique([quoteId, version])
+  @@index([quoteId, version])
+  @@map("quote_revisions")
+}
+
+/// One buildable thing inside a quotation — "Vanity 3", "Kitchen — L shape".
+/// Each prints its own subtotal.
+model QuoteUnit {
+  id         String @id @default(cuid())
+  revisionId String
+  name       String
+  type       String @default("Other")
+  sortOrder  Int    @default(0)
+
+  revision QuoteRevision @relation(fields: [revisionId], references: [id], onDelete: Cascade)
+  lines    QuoteLine[]
+
+  @@index([revisionId, sortOrder])
+  @@map("quote_units")
+}
+
+/// A priced line. Everything here is a SNAPSHOT taken when the line was added —
+/// it deliberately does not join back to CatalogItem for display, so changing
+/// your rate master never rewrites an existing quotation.
+model QuoteLine {
+  id     String @id @default(cuid())
+  unitId String
+
+  /// Provenance only (nullable, SetNull) — never read for display.
+  catalogItemId String?
+
+  sectionLabel String @default("")
+  name         String
+  attrsText    String @default("")
+  note         String @default("")
+
+  /// Unit of measure (sqft, rft, pc…). Named uom, not `unit`, because `unit`
+  /// already means the QuoteUnit this line sits in.
+  uom String @default("pc")
+
+  /// Only meaningful when uom = sqft: qty is derived as w × h × nos.
+  widthFt  Decimal? @db.Decimal(10, 3)
+  heightFt Decimal? @db.Decimal(10, 3)
+  nos      Decimal? @db.Decimal(10, 2)
+
+  qty    Decimal @default(0) @db.Decimal(12, 3)
+  rate   Decimal @default(0) @db.Decimal(14, 2)
+  /// Persisted qty × rate so reporting queries never have to multiply.
+  amount Decimal @default(0) @db.Decimal(14, 2)
+
+  sortOrder Int @default(0)
+
+  unitRef QuoteUnit @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@index([unitId, sortOrder])
+  @@map("quote_lines")
+}
+
+/// Monotonic counters for human-facing numbering (scope = "quote:2026").
+model Counter {
+  scope String @id
+  value Int    @default(0)
+
+  @@map("counters")
+}

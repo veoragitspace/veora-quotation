@@ -1,0 +1,21 @@
+# Keep the upload small — everything here is either rebuilt on Vercel or is
+# local-only tooling.
+node_modules
+.next
+out
+build
+.git
+.DS_Store
+
+# Secrets and local database state never leave this machine.
+.env
+.env.*
+!.env.example
+.localdb
+*.db
+*.db-journal
+
+# Local verification artefacts.
+.ui-check
+coverage
+*.tsbuildinfo

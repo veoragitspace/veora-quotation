@@ -1,0 +1,100 @@
+@import "tailwindcss";
+
+/*
+ * Veora Quotation — design tokens.
+ *
+ * Deliberately committed to a single light appearance. This is a document tool:
+ * what you see while building a quotation should match the paper it prints on,
+ * and a dark preview of a white A4 page helps nobody.
+ */
+@theme {
+  --color-accent: #e50914;
+  --color-accent-dark: #b00710;
+  --color-accent-tint: #fef2f2;
+  --color-canvas: #faf4f2;
+  --color-ink: #0f172a;
+
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial,
+    sans-serif;
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    background: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    letter-spacing: -0.011em;
+  }
+
+  /* Numeric columns line up only if the digits are the same width. */
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Display face: tighter tracking for headings and money. */
+  .display {
+    letter-spacing: -0.02em;
+  }
+
+  /* Spinners on every quantity field are visual noise; keep them, mute them. */
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    opacity: 0.35;
+  }
+
+  input[type="number"] {
+    -moz-appearance: textfield;
+  }
+
+  ::selection {
+    background: #fecdd3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/*
+ * Print: the on-screen preview and the printed page are the same DOM. Chrome's
+ * print path is the fallback for anyone who would rather not download the PDF.
+ */
+@media print {
+  body {
+    background: #fff;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-sheet {
+    position: static !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+  }
+
+  /* Never split a unit's header away from its first rows. */
+  .print-keep {
+    break-inside: avoid;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+}
